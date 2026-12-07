@@ -5,6 +5,7 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 add_library(paymos_sdk INTERFACE)
+set_target_properties(paymos_sdk PROPERTIES EXPORT_NAME sdk)
 add_library(paymos::sdk ALIAS paymos_sdk)
 
 target_compile_features(paymos_sdk INTERFACE cxx_std_17)
