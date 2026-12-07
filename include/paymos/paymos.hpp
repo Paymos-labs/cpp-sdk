@@ -160,16 +160,28 @@ inline std::string escape_json(std::string_view sv) {
     return oss.str();
 }
 
-}  // namespace detail
-
-inline std::string sha256_hex(std::string_view msg) {
-    return detail::to_hex(detail::sha256_raw(msg));
+inline std::string base64_encode(const uint8_t* data, size_t len) {
+    static constexpr char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        const uint32_t b0 = data[i];
+        const uint32_t b1 = (i + 1 < len) ? data[i + 1] : 0u;
+        const uint32_t b2 = (i + 2 < len) ? data[i + 2] : 0u;
+        const uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push_back(kAlphabet[(triple >> 18) & 0x3Fu]);
+        out.push_back(kAlphabet[(triple >> 12) & 0x3Fu]);
+        out.push_back((i + 1 < len) ? kAlphabet[(triple >> 6) & 0x3Fu] : '=');
+        out.push_back((i + 2 < len) ? kAlphabet[triple & 0x3Fu] : '=');
+    }
+    return out;
 }
 
-inline std::string hmac_sha256_hex(std::string_view key, std::string_view msg) {
+inline std::array<uint8_t, 32> hmac_sha256_raw(std::string_view key, std::string_view msg) {
     std::array<uint8_t, 64> block{};
     if (key.size() > 64) {
-        const auto hashed = detail::sha256_raw(key);
+        const auto hashed = sha256_raw(key);
         std::copy(hashed.begin(), hashed.end(), block.begin());
     } else {
         for (size_t i = 0; i < key.size(); ++i) {
@@ -184,11 +196,26 @@ inline std::string hmac_sha256_hex(std::string_view key, std::string_view msg) {
         outer_input[i] = static_cast<char>(block[i] ^ 0x5cu);
     }
     std::copy(msg.begin(), msg.end(), inner_input.begin() + 64);
-    const auto inner_hash = detail::sha256_raw(inner_input);
+    const auto inner_hash = sha256_raw(inner_input);
     for (size_t i = 0; i < 32; ++i) {
         outer_input[64 + i] = static_cast<char>(inner_hash[i]);
     }
-    return detail::to_hex(detail::sha256_raw(outer_input));
+    return sha256_raw(outer_input);
+}
+
+}  // namespace detail
+
+inline std::string sha256_hex(std::string_view msg) {
+    return detail::to_hex(detail::sha256_raw(msg));
+}
+
+inline std::string hmac_sha256_hex(std::string_view key, std::string_view msg) {
+    return detail::to_hex(detail::hmac_sha256_raw(key, msg));
+}
+
+inline std::string hmac_sha256_base64(std::string_view key, std::string_view msg) {
+    const auto digest = detail::hmac_sha256_raw(key, msg);
+    return detail::base64_encode(digest.data(), digest.size());
 }
 
 inline bool constant_time_equal(std::string_view a, std::string_view b) noexcept {
@@ -202,24 +229,57 @@ inline bool constant_time_equal(std::string_view a, std::string_view b) noexcept
     return diff == 0;
 }
 
-enum class Environment { Production, Sandbox };
+inline std::string build_string_to_sign(std::string_view timestamp,
+                                        std::string_view method,
+                                        std::string_view path,
+                                        std::string_view query = "",
+                                        std::string_view body = "") {
+    std::string upper_method(method);
+    std::transform(upper_method.begin(), upper_method.end(), upper_method.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    const std::string body_hash = body.empty() ? std::string() : sha256_hex(body);
+    std::string out;
+    out.reserve(timestamp.size() + upper_method.size() + path.size() + query.size() + body_hash.size() + 4);
+    out.append(timestamp);
+    out.push_back('\n');
+    out.append(upper_method);
+    out.push_back('\n');
+    out.append(path);
+    out.push_back('\n');
+    out.append(query);
+    out.push_back('\n');
+    out.append(body_hash);
+    return out;
+}
+
+inline std::string authorization_header(std::string_view api_key,
+                                        std::string_view api_secret,
+                                        std::string_view timestamp,
+                                        std::string_view method,
+                                        std::string_view path,
+                                        std::string_view query = "",
+                                        std::string_view body = "") {
+    const std::string msg = build_string_to_sign(timestamp, method, path, query, body);
+    return "HMAC-SHA256 " + std::string(api_key) + ":" + hmac_sha256_base64(api_secret, msg);
+}
 
 struct Config {
     std::string api_key;
-    Environment environment = Environment::Production;
+    std::string api_secret;
     std::string base_url;
 
-    static constexpr const char* kProductionBaseUrl = "https://api.paymos.io";
-    static constexpr const char* kSandboxBaseUrl = "https://sandbox-api.paymos.io";
+    // Sandbox (pk_test_*) and Production (pk_live_*) share https://api.paymos.io.
+    static constexpr const char* kDefaultBaseUrl = "https://api.paymos.io";
 
-    static Config make(std::string api_key, Environment env = Environment::Production,
+    static Config make(std::string api_key,
+                       std::string api_secret,
                        std::string base_url_override = "") {
         Config cfg;
         cfg.api_key = detail::trim(api_key);
-        cfg.environment = env;
+        cfg.api_secret = detail::trim(api_secret);
         std::string url = detail::trim(base_url_override);
         if (url.empty()) {
-            url = (env == Environment::Production) ? kProductionBaseUrl : kSandboxBaseUrl;
+            url = kDefaultBaseUrl;
         }
         while (!url.empty() && url.back() == '/') {
             url.pop_back();
@@ -228,20 +288,31 @@ struct Config {
         return cfg;
     }
 
-    std::vector<std::pair<std::string, std::string>> auth_headers() const {
-        return {
-            {"X-Api-Key", api_key},
+    std::vector<std::pair<std::string, std::string>> signed_headers(
+        std::string_view timestamp,
+        std::string_view method,
+        std::string_view path,
+        std::string_view query = "",
+        std::string_view body = "") const {
+        std::vector<std::pair<std::string, std::string>> headers = {
+            {"Authorization", authorization_header(api_key, api_secret, timestamp, method, path, query, body)},
+            {"X-Request-Timestamp", std::string(timestamp)},
             {"Accept", "application/json"},
-            {"Content-Type", "application/json"},
-            {"User-Agent", "paymos-cpp/1.0.0"}
+            {"User-Agent", "paymos-cpp/1.0.2"}
         };
+        if (!body.empty()) {
+            headers.emplace_back("Content-Type", "application/json");
+        }
+        return headers;
     }
 
-    std::string invoices_url() const { return base_url + "/api/v1/invoices"; }
-    std::string invoice_url(std::string_view id) const { return base_url + "/api/v1/invoices/" + std::string(id); }
-    std::string payment_channels_url() const { return base_url + "/api/v1/payment-channels"; }
-    std::string refunds_url() const { return base_url + "/api/v1/refunds"; }
-    std::string withdrawals_url() const { return base_url + "/api/v1/withdrawals"; }
+    std::string time_url() const { return base_url + "/v1/time"; }
+    std::string invoices_url() const { return base_url + "/v1/invoices"; }
+    std::string invoice_url(std::string_view id) const { return base_url + "/v1/invoices/" + std::string(id); }
+    std::string payment_channels_url() const { return base_url + "/v1/payment-channels"; }
+    std::string refunds_url() const { return base_url + "/v1/refunds"; }
+    std::string withdrawals_url() const { return base_url + "/v1/withdrawals"; }
+    std::string balances_url() const { return base_url + "/v1/balances"; }
 };
 
 class WebhookVerifier {
@@ -317,26 +388,27 @@ public:
 };
 
 struct CreateInvoiceRequest {
+    std::string project_id;
     std::string amount;
     std::string currency = "USD";
     std::string external_order_id;
-    std::string description;
-    std::string success_url;
-    std::string cancel_url;
-    std::string customer_email;
+    std::string network;
+    std::string client_id;
 
     std::string to_json() const {
         std::string cur = detail::trim(currency);
         std::transform(cur.begin(), cur.end(), cur.begin(),
                        [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        std::string net = detail::trim(network);
+        std::transform(net.begin(), net.end(), net.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
         std::vector<std::pair<std::string_view, std::string>> fields = {
+            {"project_id", detail::trim(project_id)},
             {"amount", detail::trim(amount)},
             {"currency", cur},
-            {"externalOrderId", detail::trim(external_order_id)},
-            {"description", detail::trim(description)},
-            {"successUrl", detail::trim(success_url)},
-            {"cancelUrl", detail::trim(cancel_url)},
-            {"customerEmail", detail::trim(customer_email)}
+            {"external_order_id", detail::trim(external_order_id)},
+            {"network", net},
+            {"client_id", detail::trim(client_id)}
         };
         std::ostringstream oss;
         oss << '{';

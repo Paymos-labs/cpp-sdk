@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(paymos-sdk VERSION 1.0.0 LANGUAGES CXX)
+project(paymos-sdk VERSION 1.0.2 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)

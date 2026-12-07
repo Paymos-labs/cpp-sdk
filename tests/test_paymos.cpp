@@ -29,39 +29,60 @@ int main() {
               "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
           "hmac_sha256 rfc4231");
 
-    // 3. Config URLs & headers
-    auto prod = paymos::Config::make("pm_live_abc", paymos::Environment::Production);
-    auto sb = paymos::Config::make("pm_test_abc", paymos::Environment::Sandbox);
-    check(prod.invoices_url() == "https://api.paymos.io/api/v1/invoices", "prod invoices_url");
-    check(sb.invoices_url() == "https://sandbox-api.paymos.io/api/v1/invoices", "sandbox invoices_url");
-    check(prod.auth_headers().at(0).first == "X-Api-Key" &&
-              prod.auth_headers().at(0).second == "pm_live_abc",
-          "auth header");
+    // 3. Canonical Paymos SDK conformance vectors (plugins/sdk-conformance/contract.json)
+    check(paymos::authorization_header(
+              "pk_test_key", "sk_test_secret", "1700000000",
+              "POST", "/v1/invoices", "", R"({"amount":"10.00"})") ==
+              "HMAC-SHA256 pk_test_key:AS+pbf8GlSGee9Oh5XhpasBpXB488AGEoqjDMx+dwak=",
+          "canonical post_signing vector");
+    check(paymos::authorization_header(
+              "pk_test_key", "sk_test_secret", "1700000000",
+              "POST", "/v1/invoices/inv_74BPZFhr9qy9Uz2fbRkdJX/cancel", "", "") ==
+              "HMAC-SHA256 pk_test_key:3vOr/bIyVDPQWapX33E1H5tdzAseP+orHIX0q/HNuR8=",
+          "canonical post_empty_body_signing vector");
+    check(paymos::authorization_header(
+              "pk_test_key", "sk_test_secret", "1700000000",
+              "GET", "/v1/invoices",
+              "?limit=50&project_id=prj%2Fa&status=paid&status=paid_over", "") ==
+              "HMAC-SHA256 pk_test_key:O8M5GGSzzJAgj5w1jDViIWS4njJvohvnZi7+twuG+e0=",
+          "canonical get_query_signing vector");
 
-    // 4. Webhook verification
-    const std::string secret = "whsec_cpp_test_01";
-    const std::string body = R"({"eventId":"evt_1","eventType":"invoice.paid"})";
-    const int64_t ts = 1796590000;
-    const std::string sig = paymos::WebhookVerifier::sign(ts, body, secret);
+    // 4. Config URLs & signed headers (single canonical host https://api.paymos.io)
+    auto cfg = paymos::Config::make("pk_test_key", "sk_test_secret");
+    check(cfg.invoices_url() == "https://api.paymos.io/v1/invoices", "invoices_url");
+    check(cfg.withdrawals_url() == "https://api.paymos.io/v1/withdrawals", "withdrawals_url");
+    check(cfg.balances_url() == "https://api.paymos.io/v1/balances", "balances_url");
+    const auto hdrs = cfg.signed_headers("1700000000", "POST", "/v1/invoices", "", R"({"amount":"10.00"})");
+    check(hdrs.at(0).first == "Authorization" &&
+              hdrs.at(0).second == "HMAC-SHA256 pk_test_key:AS+pbf8GlSGee9Oh5XhpasBpXB488AGEoqjDMx+dwak=",
+          "signed Authorization header");
+    check(hdrs.at(1).first == "X-Request-Timestamp" && hdrs.at(1).second == "1700000000",
+          "X-Request-Timestamp header");
 
-    check(paymos::WebhookVerifier::verify(body, sig, secret, ts + 20), "webhook valid");
-    const std::string old_hmac = paymos::hmac_sha256_hex("whsec_old", std::to_string(ts) + "." + body);
-    const std::string cur_hmac = paymos::hmac_sha256_hex(secret, std::to_string(ts) + "." + body);
-    const std::string dual = "t=" + std::to_string(ts) + ",v1=" + old_hmac + ",v1=" + cur_hmac;
-    check(paymos::WebhookVerifier::verify(body, dual, secret, ts + 10), "webhook dual-v1 rotation");
-    check(!paymos::WebhookVerifier::verify(body + " ", sig, secret, ts + 10), "webhook tampered");
-    check(!paymos::WebhookVerifier::verify(body, sig, secret, ts + 400), "webhook expired");
-    check(!paymos::WebhookVerifier::verify(body, "invalid", secret, ts), "webhook malformed");
+    // 5. Canonical dual-v1 webhook vector
+    const std::string vec_body =
+        R"({"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}})";
+    const std::string vec_hdr =
+        "t=1700000000,v1=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b";
+    check(paymos::WebhookVerifier::verify(vec_body, vec_hdr, "whsec_test_secret", 1700000000),
+          "canonical dual-v1 webhook vector");
+    check(!paymos::WebhookVerifier::verify(vec_body + " ", vec_hdr, "whsec_test_secret", 1700000000),
+          "webhook tampered");
+    check(!paymos::WebhookVerifier::verify(vec_body, vec_hdr, "whsec_test_secret", 1700000400),
+          "webhook expired");
+    check(!paymos::WebhookVerifier::verify(vec_body, "invalid", "whsec_test_secret", 1700000000),
+          "webhook malformed");
 
-    // 5. Invoice JSON serialization
+    // 6. Canonical invoice JSON serialization
     paymos::CreateInvoiceRequest req;
+    req.project_id = "prj_1";
     req.amount = "49.50";
     req.currency = "usd";
     req.external_order_id = "ORD-42";
-    req.description = "Pro \"Plan\"";
-    req.success_url = "https://merchant.example/ok";
+    req.network = "trc20";
+    req.client_id = "cust-\"42\"";
     check(req.to_json() ==
-              R"({"amount":"49.50","currency":"USD","externalOrderId":"ORD-42","description":"Pro \"Plan\"","successUrl":"https://merchant.example/ok"})",
+              R"({"project_id":"prj_1","amount":"49.50","currency":"USD","external_order_id":"ORD-42","network":"TRC20","client_id":"cust-\"42\""})",
           "invoice to_json");
 
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
