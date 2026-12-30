@@ -85,5 +85,43 @@ int main() {
               R"({"project_id":"prj_1","amount":"49.50","currency":"USD","external_order_id":"ORD-42","network":"TRC20","client_id":"cust-\"42\""})",
           "invoice to_json");
 
+    // 7. base_url percent-encoding & non-root path hardening (R10-A5-05)
+    check(paymos::Config::make("pk_test_key", "sk_test_secret", "https://api.paymos.io").base_url ==
+              "https://api.paymos.io",
+          "base_url accepts bare root");
+    check(paymos::Config::make("pk_test_key", "sk_test_secret", "https://api.paymos.io/").base_url ==
+              "https://api.paymos.io",
+          "base_url accepts single trailing slash");
+    check(paymos::Config::make("pk_test_key", "sk_test_secret", "https://api.paymos.io:8443/").base_url ==
+              "https://api.paymos.io:8443",
+          "base_url accepts port with single trailing slash");
+    check(paymos::Config::make("pk_test_key", "sk_test_secret", "https://[2606:4700:4700::1111]/").base_url ==
+              "https://[2606:4700:4700::1111]",
+          "base_url accepts public IPv6 with single trailing slash");
+
+    const std::vector<std::string> bad_base_urls = {
+        "https://%6c%6f%63%61%6c%68%6f%73%74",
+        "https://%31%32%37.0.0.1",
+        "https://api.paymos.io%2Fevil.example",
+        "https://api.paymos.io/%2e%2e",
+        "https://api.paymos.io/prefix",
+        "https://api.paymos.io/v1",
+        "https://api.paymos.io/v1/",
+        "https://api.paymos.io//",
+        "https://api.paymos.io///",
+        "https:///",
+        "https://[2606:4700:4700::1111]//",
+        "https://[2606:4700:4700::1111]/v1"
+    };
+    for (const auto& bad : bad_base_urls) {
+        bool threw = false;
+        try {
+            (void)paymos::Config::make("pk_test_key", "sk_test_secret", bad);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "base_url rejects " + bad);
+    }
+
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

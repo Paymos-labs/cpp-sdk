@@ -421,6 +421,9 @@ inline std::string validate_base_url(std::string_view raw, const char* default_u
     if (has_crlf_or_nul(raw)) {
         throw std::invalid_argument("Paymos base_url must not contain CR, LF, or NUL characters.");
     }
+    if (raw.find('%') != std::string_view::npos) {
+        throw std::invalid_argument("Paymos base_url must not contain percent-encoding ('%').");
+    }
     std::string url = trim(raw);
     if (url.empty()) {
         return std::string(default_url);
@@ -430,9 +433,6 @@ inline std::string validate_base_url(std::string_view raw, const char* default_u
             throw std::invalid_argument(
                 "Paymos base_url must not contain whitespace, control characters, userinfo, query, fragment, or backslashes.");
         }
-    }
-    while (!url.empty() && url.back() == '/') {
-        url.pop_back();
     }
     constexpr std::string_view kHttpsPrefix = "https://";
     if (url.size() <= kHttpsPrefix.size()) {
@@ -447,7 +447,16 @@ inline std::string validate_base_url(std::string_view raw, const char* default_u
     }
     const std::string_view rest(url.data() + kHttpsPrefix.size(), url.size() - kHttpsPrefix.size());
     const size_t slash = rest.find('/');
-    const std::string_view authority = (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
+    std::string_view authority = rest;
+    bool has_single_trailing_slash = false;
+    if (slash != std::string_view::npos) {
+        const std::string_view raw_path = rest.substr(slash);
+        if (raw_path != "/") {
+            throw std::invalid_argument("Paymos base_url must not include a path.");
+        }
+        authority = rest.substr(0, slash);
+        has_single_trailing_slash = true;
+    }
     if (authority.empty() || authority.front() == ':') {
         throw std::invalid_argument("Paymos base_url must include a non-empty host.");
     }
@@ -494,6 +503,9 @@ inline std::string validate_base_url(std::string_view raw, const char* default_u
             throw std::invalid_argument(
                 "Paymos base_url must not target loopback, private, link-local, non-canonical, or reserved IPv4 addresses.");
         }
+    }
+    if (has_single_trailing_slash) {
+        url.pop_back();
     }
     return url;
 }
